@@ -1,0 +1,81 @@
+# Guide: Porting the Rust Image Morpher to a Kotlin Android App
+
+This document outlines the core concepts of the Rust-based image morphing application and provides a technical guide for implementing similar logic in a Kotlin Android app.
+
+## 1. Core Concepts
+
+The application transforms one image into another by treating the source image as a grid of colored particles that rearrange themselves to form the target image. This creates a fluid, organic morphing effect. The process relies on two key computational components: a **particle simulation** (running on the CPU) and a **Voronoi diagram generator** (running on the GPU).
+
+### a. Particle Simulation
+
+-   **Seeds**: The source image is down-sampled into a grid of "seeds" or particles. Each seed has a color derived from the source image and a position.
+-   **Physics**: These seeds are treated as particles in a 2D physics simulation. In each frame of the animation, forces are applied to each particle to update its position:
+    1.  **Destination Force**: A primary force pulls each particle from its original position towards its final destination in the target image layout.
+    2.  **Repulsion Force**: Particles push away from their immediate neighbors to prevent clumping and ensure they are evenly distributed, creating a more fluid look.
+    3.  **Wall Force**: A force that pushes particles away from the edges of the screen, keeping them within the visible area.
+-   **Animation**: The combination of these forces, updated over many frames, creates the smooth animation of particles moving from the source configuration to the target configuration. This logic is found in `src/app/morph_sim.rs`.
+
+### b. Voronoi Diagram and the Jump Flooding Algorithm (JFA)
+
+While the particles are moving, the application needs to decide which particle's color should be drawn at every single pixel on the screen. The rule is simple: **every pixel on the screen takes the color of the nearest particle.** The structure that defines these regions of "nearest particles" is called a Voronoi diagram.
+
+-   **Challenge**: Calculating the nearest particle for every pixel on a high-resolution screen in real-time is computationally expensive.
+-   **Solution**: The application uses a highly efficient, parallel algorithm called the **Jump Flooding Algorithm (JFA)** to compute the Voronoi diagram on the GPU.
+-   **How JFA Works**:
+    1.  An "ID texture" is created, the same size as the screen. Initially, only the pixels where particles are located have their ID written to this texture.
+    2.  The algorithm then runs in multiple passes with an exponentially decreasing `step` size (e.g., 256, 128, 64, ..., 1).
+    3.  In each pass, every pixel looks at its neighbors at the current `step` distance in 8 directions (up, down, left, right, and diagonals). It checks which particle its neighbors belong to and, if their particle is closer, the pixel updates its own ID to match.
+    4.  After just a few passes, this "flooding" of information ensures that every pixel on the screen knows which particle it is closest to. This is implemented in the `src/shaders/jfa.wgsl` shader.
+
+## 2. Key Code Components in the Rust Project
+
+-   **`src/app.rs`**: The main application file. It uses the `eframe` GUI toolkit and the `wgpu` library to manage the GPU rendering pipeline. Its key responsibilities are:
+    -   Setting up the render passes.
+    -   Loading the WGSL shaders.
+    -   Managing GPU buffers and textures for the particle data and the JFA process.
+    -   Orchestrating the render loop: (1) run the particle simulation, (2) upload particle data to the GPU, (3) run the JFA shader passes, (4) run the final shading pass to draw the result.
+
+-   **`src/app/morph_sim.rs`**: Contains all the CPU-side physics simulation logic.
+    -   `init_image()`: Reads an image and generates the initial grid of particles (`CellBody` objects).
+    -   `Sim` struct: Manages the state of the entire particle system.
+    -   `CellBody` struct: Represents a single particle, holding its position, velocity, acceleration, and forces.
+    -   `update()`: The main simulation function that updates all particle positions for a single frame.
+
+-   **`src/shaders/`**: WGSL shader files that run on the GPU.
+    -   `jfa.wgsl`: The core of the Voronoi calculation.
+    -   `shade.wgsl`: The final render pass. It uses the result of the JFA (the ID texture) to look up the correct particle color for each pixel and draw it to the screen.
+
+## 3. Guide for Porting to Kotlin/Android
+
+To implement this in Android, you will need to replace the Rust-specific libraries (`wgpu`, `eframe`) with their Android equivalents and translate the core logic.
+
+### a. Graphics API and Shaders
+
+-   **Use OpenGL ES**: Android's native graphics library is OpenGL ES. You will use a `GLSurfaceView` to create a rendering surface and a `GLSurfaceView.Renderer` to handle the drawing logic.
+-   **Translate WGSL to GLSL**: The WGSL shaders must be rewritten in GLSL (OpenGL Shading Language), which is C-like. The logic is a 1-to-1 translation.
+    -   `@group(0) @binding(0) var<uniform> params: JfaParams;` in WGSL becomes `uniform JfaParams params;` in GLSL.
+    -   Texture lookups and vector math are very similar.
+    -   The final output of a fragment shader is written to the special variable `gl_FragColor`.
+
+### b. Rendering Setup
+
+-   **`GLSurfaceView`**: This will be your main view for rendering.
+-   **Framebuffer Objects (FBOs)**: The JFA requires rendering the output of a shader pass to a texture, which is then used as input for the next pass (this is known as "ping-ponging"). In OpenGL, you achieve this with Framebuffer Objects (FBOs). You will need at least two textures (`ids_a`, `ids_b`) and one FBO. In each JFA pass, you will bind one texture to the FBO as a render target and use the other as an input `sampler2D` uniform in your GLSL shader.
+-   **Render Loop (`onDrawFrame`)**: Your `onDrawFrame` method will contain the logic for a single frame:
+    1.  Update the particle simulation on the CPU.
+    2.  Upload the updated particle positions/colors to the GPU (e.g., as a texture or a uniform buffer).
+    3.  Bind the FBO and run the JFA shader passes, ping-ponging between your off-screen textures.
+    4.  Unbind the FBO to render to the screen.
+    5.  Run the final `shade.glsl` shader, using the final JFA texture as input to color the pixels.
+
+### c. Particle Simulation in Kotlin
+
+-   The logic from `src/app/morph_sim.rs` can be directly translated into Kotlin classes.
+-   Create a `data class CellBody(...)` to hold the state of a single particle.
+-   Create a `class Sim(...)` to manage an `ArrayList<CellBody>` and contain the `update()` method.
+-   This `update()` method will be called from your `onDrawFrame` method once per frame to move the particles on the CPU.
+
+### d. Image Handling and UI
+
+-   **Bitmaps**: Use Android's `Bitmap` class to load the source and target images. Write a Kotlin function equivalent to `init_colors` that iterates over a `Bitmap`'s pixels to generate the initial particle list.
+-   **UI**: Use Jetpack Compose or Android XML layouts to build the UI for selecting images and controlling parameters like animation speed or particle resolution. These values will be passed to your `Sim` class and your GLSL shaders (as uniforms).
